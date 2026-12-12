@@ -100,6 +100,37 @@
             </label>
         </div>
 
+        <div class="grid grid-tight">
+            <div class="field switch-field">
+                <span class="label">本地主浏览器</span>
+                <label class="switch">
+                    <input type="checkbox" id="f-local-master">
+                    <span class="track"><span class="thumb"></span></span>
+                </label>
+            </div>
+
+            <div class="field switch-field">
+                <span class="label">首选主浏览器</span>
+                <label class="switch">
+                    <input type="checkbox" id="f-preferred-master">
+                    <span class="track"><span class="thumb"></span></span>
+                </label>
+            </div>
+
+            <label class="field" for="f-os-level">
+                <span class="label">OS 级别</span>
+                <input type="number" id="f-os-level" min="0" max="255" step="1">
+            </label>
+
+            <div class="field switch-field">
+                <span class="label">WINS 服务</span>
+                <label class="switch">
+                    <input type="checkbox" id="f-wins-support">
+                    <span class="track"><span class="thumb"></span></span>
+                </label>
+            </div>
+        </div>
+
         <div class="card-foot">
             <button type="button" class="btn btn-primary" id="btn-save-global">保存服务器设置</button>
             <button type="button" class="btn btn-plain" id="btn-reset-global">撤销修改</button>

@@ -530,6 +530,22 @@ def default_netbios():
     return re.sub(r"[^A-Za-z0-9_-]", "", host)[:15].upper()
 
 
+def parse_bool(raw, default):
+    text = (raw or "").strip().lower()
+    if text in ("yes", "true", "1", "on"):
+        return True
+    if text in ("no", "false", "0", "off"):
+        return False
+    return default
+
+
+def int_or(raw, default):
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+
+
 def global_state(conf):
     g = conf.section("global")
     if g is None:
@@ -539,6 +555,10 @@ def global_state(conf):
             "server_string": "",
             "anonymous": False,
             "security": "user",
+            "local_master": True,
+            "preferred_master": False,
+            "os_level": 20,
+            "wins_support": False,
         }
     map_guest = (Conf.get(g, "map to guest") or "Never").strip()
     return {
@@ -548,6 +568,10 @@ def global_state(conf):
         "anonymous": map_guest.lower() not in ("never", ""),
         "security": Conf.get(g, "security") or "user",
         "map_to_guest": map_guest,
+        "local_master": parse_bool(Conf.get(g, "local master"), True),
+        "preferred_master": parse_bool(Conf.get(g, "preferred master"), False),
+        "os_level": int_or(Conf.get(g, "os level"), 20),
+        "wins_support": parse_bool(Conf.get(g, "wins support"), False),
     }
 
 
@@ -813,10 +837,28 @@ def cmd_global_save(payload):
     if len(server_string) > 120:
         raise Fail("描述最多 120 个字符")
 
+    os_level_raw = payload.get("os_level")
+    if os_level_raw is None or str(os_level_raw).strip() == "":
+        raise Fail("OS 级别需为 0 到 255 的整数")
+    try:
+        os_level = int(str(os_level_raw).strip())
+    except ValueError:
+        raise Fail("OS 级别需为 0 到 255 的整数")
+    if os_level < 0 or os_level > 255:
+        raise Fail("OS 级别需为 0 到 255 的整数")
+
+    local_master = bool(payload.get("local_master"))
+    preferred_master = bool(payload.get("preferred_master"))
+    wins_support = bool(payload.get("wins_support"))
+
     conf = load_conf()
     g = conf.ensure_section("global")
     Conf.set(g, "netbios name", netbios)
     Conf.set(g, "workgroup", workgroup)
+    Conf.set(g, "local master", "yes" if local_master else "no")
+    Conf.set(g, "preferred master", "yes" if preferred_master else "no")
+    Conf.set(g, "os level", str(os_level))
+    Conf.set(g, "wins support", "yes" if wins_support else "no")
     if server_string:
         Conf.set(g, "server string", server_string)
     else:

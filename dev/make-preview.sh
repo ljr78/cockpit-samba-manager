@@ -62,7 +62,13 @@ window.addEventListener("load", function () {
 });
 """)
 
+variant("preview-server.html", """
+window.addEventListener("load", function () {
+  setTimeout(function () { document.getElementById("tab-btn-server").click(); }, 400);
+});
+""")
+
 pathlib.Path("preview-dark.html").write_text(
     s.replace('<html lang="zh-CN">', '<html lang="zh-CN" data-color-mode="dark">'))
 PY
-echo "预览文件已生成：preview.html / preview-modal.html / preview-share-users.html / preview-accounts.html / preview-accounts-edit.html / preview-dark.html"
+echo "预览文件已生成：preview.html / preview-server.html / preview-modal.html / preview-share-users.html / preview-accounts.html / preview-accounts-edit.html / preview-dark.html"

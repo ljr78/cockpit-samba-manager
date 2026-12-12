@@ -157,16 +157,25 @@
         $("f-workgroup").value = global.workgroup || "";
         $("f-serverstring").value = global.server_string || "";
         $("f-anonymous").checked = !!global.anonymous;
+        $("f-local-master").checked = global.local_master !== false;
+        $("f-preferred-master").checked = !!global.preferred_master;
+        $("f-os-level").value = global.os_level === undefined || global.os_level === null ? 20 : global.os_level;
+        $("f-wins-support").checked = !!global.wins_support;
         baseline = readGlobalForm();
         updateDirtyHint();
     }
 
     function readGlobalForm() {
+        var osLevel = $("f-os-level").value.trim();
         return {
             netbios_name: $("f-netbios").value.trim(),
             workgroup: $("f-workgroup").value.trim(),
             server_string: $("f-serverstring").value.trim(),
-            anonymous: $("f-anonymous").checked
+            anonymous: $("f-anonymous").checked,
+            local_master: $("f-local-master").checked,
+            preferred_master: $("f-preferred-master").checked,
+            os_level: osLevel === "" ? null : Number(osLevel),
+            wins_support: $("f-wins-support").checked
         };
     }
 
@@ -176,7 +185,11 @@
         return now.netbios_name !== baseline.netbios_name ||
             now.workgroup !== baseline.workgroup ||
             now.server_string !== baseline.server_string ||
-            now.anonymous !== baseline.anonymous;
+            now.anonymous !== baseline.anonymous ||
+            now.local_master !== baseline.local_master ||
+            now.preferred_master !== baseline.preferred_master ||
+            now.os_level !== baseline.os_level ||
+            now.wins_support !== baseline.wins_support;
     }
 
     function updateDirtyHint() {
@@ -945,6 +958,11 @@
         var payload = readGlobalForm();
         if (!payload.netbios_name) { toast("请填写服务器名称", true); return; }
         if (!payload.workgroup) { toast("请填写工作组", true); return; }
+        if (payload.os_level === null || !isFinite(payload.os_level) ||
+                payload.os_level < 0 || payload.os_level > 255) {
+            toast("OS 级别需为 0 到 255 的整数", true);
+            return;
+        }
         runAction(backend("global.save", payload), function (result) {
             // 保存成功后以服务器返回的值为新的基准，避免继续显示「有未保存的修改」
             if (result && result.status && result.status.global) {
@@ -1174,7 +1192,8 @@
             });
         })();
 
-        ["f-netbios", "f-workgroup", "f-serverstring", "f-anonymous"].forEach(function (id) {
+        ["f-netbios", "f-workgroup", "f-serverstring", "f-anonymous",
+         "f-local-master", "f-preferred-master", "f-os-level", "f-wins-support"].forEach(function (id) {
             $(id).addEventListener("input", updateDirtyHint);
             $(id).addEventListener("change", updateDirtyHint);
         });

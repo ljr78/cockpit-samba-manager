@@ -6,7 +6,7 @@
         ok: true,
         installed: true,
         version: "4.17.12-Debian",
-        module_version: "1.8.0",
+        module_version: "1.8.1",
         conf_path: "/etc/samba/smb.conf",
         hostname: "debian-fs",
         systemd: true,
@@ -16,7 +16,11 @@
             server_string: "部门文件服务器",
             anonymous: true,
             security: "user",
-            map_to_guest: "Bad User"
+            map_to_guest: "Bad User",
+            local_master: true,
+            preferred_master: true,
+            os_level: 65,
+            wins_support: true
         },
         shares: [
             {
@@ -83,6 +87,10 @@
         "\tsecurity = user",
         "\tmap to guest = Bad User",
         "\tguest account = nobody",
+        "\tlocal master = yes",
+        "\tpreferred master = yes",
+        "\tos level = 65",
+        "\twins support = yes",
         "",
         "[homes]",
         "\tcomment = Home Directories",
@@ -158,6 +166,10 @@
             snapshot.global.workgroup = payload.workgroup;
             snapshot.global.server_string = payload.server_string;
             snapshot.global.anonymous = payload.anonymous;
+            snapshot.global.local_master = payload.local_master;
+            snapshot.global.preferred_master = payload.preferred_master;
+            snapshot.global.os_level = payload.os_level;
+            snapshot.global.wins_support = payload.wins_support;
             return { ok: true, message: "配置已保存并生效", status: snapshot };
         },
         "share.save": function () {
