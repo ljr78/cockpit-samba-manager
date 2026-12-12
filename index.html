@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Samba 共享</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="../base1/cockpit.js"></script>
+</head>
+<body>
+<main id="page">
+
+    <header class="page-header">
+        <div class="header-top">
+        <div>
+            <h1>Samba 文件共享 <span class="version" id="app-version" hidden></span></h1>
+            <p class="subtitle" id="subtitle">正在读取状态…</p>
+        </div>
+        <div class="header-actions">
+            <span class="badge badge-muted" id="state-badge">读取中</span>
+            <button type="button" class="btn btn-secondary" id="btn-start">启动</button>
+            <button type="button" class="btn btn-secondary" id="btn-stop">停止</button>
+            <button type="button" class="btn btn-secondary" id="btn-restart">重启</button>
+            <button type="button" class="btn btn-plain" id="btn-refresh">刷新</button>
+        </div>
+        </div>
+
+        <nav class="tabs" id="tabs" role="tablist">
+            <button type="button" class="tab is-active" id="tab-btn-shares" role="tab" aria-selected="true">共享目录</button>
+            <button type="button" class="tab" id="tab-btn-server" role="tab" aria-selected="false">服务器设置</button>
+        </nav>
+    </header>
+
+    <div class="alert" id="alert" hidden></div>
+
+    <div class="tab-page" id="tab-page-shares" role="tabpanel">
+    <section class="card" id="shares-card">
+        <div class="card-head">
+            <h2>共享目录</h2>
+            <button type="button" class="btn btn-primary" id="btn-add-share">添加共享</button>
+        </div>
+
+        <p class="empty" id="shares-empty" hidden>还没有共享目录，点击右上角「添加共享」创建第一个。</p>
+
+        <table class="table" id="shares-table" hidden>
+            <thead>
+            <tr>
+                <th>共享名</th>
+                <th>目录</th>
+                <th>权限</th>
+                <th>匿名</th>
+                <th>用户</th>
+                <th>说明</th>
+                <th class="col-actions"></th>
+            </tr>
+            </thead>
+            <tbody id="shares-body"></tbody>
+        </table>
+    </section>
+    </div>
+
+    <div class="tab-page" id="tab-page-server" role="tabpanel" hidden>
+    <section class="card" id="install-card" hidden>
+        <h2>尚未安装 Samba</h2>
+        <button type="button" class="btn btn-primary" id="btn-install">安装 Samba</button>
+    </section>
+
+    <section class="card" id="global-card">
+        <div class="card-head">
+            <h2>服务器设置</h2>
+            <div class="head-right">
+                <span class="hint" id="global-dirty" hidden>有未保存的修改</span>
+                <button type="button" class="btn btn-secondary" id="btn-accounts">修改 Samba 密码</button>
+            </div>
+        </div>
+
+        <div class="grid">
+            <label class="field" for="f-netbios">
+                <span class="label">服务器名称</span>
+                <input type="text" id="f-netbios" maxlength="15" spellcheck="false">
+            </label>
+
+            <label class="field" for="f-workgroup">
+                <span class="label">工作组 / 域</span>
+                <input type="text" id="f-workgroup" maxlength="15" spellcheck="false">
+            </label>
+
+            <div class="field switch-field">
+                <span class="label">允许匿名访问</span>
+                <label class="switch">
+                    <input type="checkbox" id="f-anonymous">
+                    <span class="track"><span class="thumb"></span></span>
+                </label>
+            </div>
+
+            <label class="field field-wide" for="f-serverstring">
+                <span class="label">服务器描述</span>
+                <input type="text" id="f-serverstring" maxlength="120">
+            </label>
+        </div>
+
+        <div class="card-foot">
+            <button type="button" class="btn btn-primary" id="btn-save-global">保存服务器设置</button>
+            <button type="button" class="btn btn-plain" id="btn-reset-global">撤销修改</button>
+        </div>
+    </section>
+
+    <section class="card" id="status-card">
+        <h2>服务状态</h2>
+        <div class="status-grid" id="status-grid"></div>
+        <details class="logs" id="config-box">
+            <summary id="config-summary">配置文件</summary>
+            <pre id="config-text"></pre>
+        </details>
+    </section>
+    </div>
+
+</main>
+
+<div class="modal" id="modal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <h2 id="modal-title">添加共享</h2>
+        <form id="share-form">
+            <label class="field" for="s-name">
+                <span class="label">共享名</span>
+                <input type="text" id="s-name" maxlength="80" spellcheck="false">
+            </label>
+
+            <div class="field">
+                <label class="label" for="s-path">目录路径</label>
+                <div class="path-wrap">
+                    <input type="text" id="s-path" spellcheck="false">
+                    <div class="path-suggest" id="s-path-suggest" hidden></div>
+                </div>
+            </div>
+
+            <label class="field" for="s-comment">
+                <span class="label">说明</span>
+                <input type="text" id="s-comment" maxlength="120">
+            </label>
+
+            <div class="field">
+                <span class="label">用户权限</span>
+                <div class="user-list" id="s-users">
+                    <div class="user-empty">正在读取本机账号…</div>
+                </div>
+            </div>
+
+            <div class="checks">
+                <label><input type="checkbox" id="s-readonly"> 只读</label>
+                <label><input type="checkbox" id="s-guest"> 允许匿名访问</label>
+                <label><input type="checkbox" id="s-browse" checked> 在「网络」中显示</label>
+                <label><input type="checkbox" id="s-createdir" checked> 目录不存在时自动创建</label>
+            </div>
+
+
+            <p class="form-error" id="modal-error" hidden></p>
+
+            <div class="modal-foot">
+                <button type="button" class="btn btn-plain" id="btn-cancel">取消</button>
+                <button type="submit" class="btn btn-primary" id="btn-save-share">保存</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<div class="modal" id="account-modal" hidden>
+    <div class="modal-dialog modal-wide" role="dialog" aria-modal="true" aria-labelledby="account-title">
+        <h2 id="account-title">Samba 账号与密码</h2>
+        <p class="form-error" id="account-error" hidden></p>
+
+        <table class="table" id="account-table">
+            <thead>
+            <tr>
+                <th>用户名</th>
+                <th>UID</th>
+                <th>Samba 账号</th>
+                <th class="col-actions"></th>
+            </tr>
+            </thead>
+            <tbody id="account-body"></tbody>
+        </table>
+
+        <div class="modal-foot">
+            <button type="button" class="btn btn-plain" id="btn-account-close">关闭</button>
+        </div>
+    </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>

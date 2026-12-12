@@ -1,0 +1,14 @@
+{
+  "version": 0,
+  "name": "samba-manager",
+  "requires": {
+    "cockpit": "246"
+  },
+  "content-security-policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'",
+  "menu": {
+    "index": {
+      "label": "Samba 共享",
+      "order": 102
+    }
+  }
+}

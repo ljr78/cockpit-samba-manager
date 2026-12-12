@@ -1,0 +1,1251 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+samba-manager 后端助手（由 Cockpit 页面以 root 身份调用）
+
+用法：  samba-helper <命令>    （参数通过 stdin 传入 JSON）
+输出：  一份 JSON 到 stdout，形如 {"ok": true, ...} 或 {"ok": false, "error": "..."}
+退出码恒为 0，前端只需判断 ok 字段。
+
+命令列表：
+  status           读取完整状态（服务、全局配置、共享列表、地址）
+  global.save      保存服务器名称 / 工作组 / 描述 / 匿名访问
+  share.save       新建或修改共享目录
+  share.delete     删除共享
+  service          启动 / 停止 / 重启 / 重载 smbd nmbd
+  install          安装 Samba（apt）
+  users.list       列出本机可用的本地用户及其 Samba 账号状态
+  user.save        添加 Samba 账号或修改 Samba 密码
+  user.delete      从 Samba 移除账号（系统账号保留）
+
+可用的环境变量（主要用于本地测试）：
+  SM_ROOT         把系统根目录指向别处，例如 /tmp/smroot
+  SM_NO_SYSTEMD    设为 1 时跳过 systemctl 调用
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# tempfile / traceback 只在写入或异常分支才用到，改成用到时再导入：
+# 每次页面刷新都要启动一次这个脚本，少导入两个模块就能省下几毫秒。
+
+ROOT = Path(os.environ.get("SM_ROOT", "/"))
+CONF = ROOT / "etc/samba/smb.conf"
+BACKUP_DIR = ROOT / "var/backups/samba-manager"
+CACHE_DIR = ROOT / "var/cache/samba-manager"
+DEFAULT_SHARE_ROOT = "/srv/samba"
+SERVICE_UNITS = ("smbd", "nmbd")
+RESERVED_SECTIONS = {"global", "homes", "printers", "print$"}
+FORBIDDEN_PATHS = {
+    "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root",
+    "/run", "/sbin", "/sys", "/usr", "/var", "/var/lib", "/var/log", "/srv",
+}
+# 共享名允许汉字等 Unicode 字符（Samba 4 的共享名是 UTF-8 的），
+# 只挡掉会破坏 smb.conf 结构或客户端无法识别的字符。
+SHARE_NAME_BAD_CHARS = set('[]=/"\\,;*?<>|')
+SHARE_NAME_MAX = 64
+NETBIOS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,14}$")
+MAX_BACKUPS = 20
+
+
+def validate_share_name(name):
+    """共享名校验：允许汉字/字母/数字/空格，挡掉破坏 smb.conf 的字符。"""
+    if not name:
+        raise Fail("请填写共享名")
+    if len(name) > SHARE_NAME_MAX:
+        raise Fail("共享名最长 %d 个字符" % SHARE_NAME_MAX)
+    if name != name.strip():
+        raise Fail("共享名首尾不能有空格")
+    for char in name:
+        if ord(char) < 32:
+            raise Fail("共享名不能包含换行、制表符等控制字符")
+        if char in SHARE_NAME_BAD_CHARS:
+            raise Fail('共享名不能包含 [ ] = / \\ " , ; * ? < > | 这些字符')
+    if name in (".", ".."):
+        raise Fail("共享名不能是 . 或 ..")
+
+
+class Fail(Exception):
+    """可以直接展示给用户的业务错误。"""
+
+
+# --------------------------------------------------------------------------
+# 小工具
+# --------------------------------------------------------------------------
+
+def run(args, timeout=30, env=None, stdin_text=None):
+    """执行命令，返回 (返回码, stdout+stderr 文本)。stdin_text 用于向 smbpasswd 传密码。"""
+    try:
+        proc = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            env=env,
+            text=True,
+            errors="replace",
+            input=stdin_text,
+        )
+        return proc.returncode, proc.stdout or ""
+    except FileNotFoundError:
+        return 127, "%s: 命令不存在" % args[0]
+    except subprocess.TimeoutExpired:
+        return 124, "%s: 执行超时" % args[0]
+    except Exception as exc:                                   # pragma: no cover
+        return 1, str(exc)
+
+
+def tail(text, limit=600):
+    text = (text or "").strip()
+    return text[-limit:]
+
+
+def truthy(value):
+    return str(value or "").strip().lower() in ("yes", "true", "1", "on")
+
+
+def cache_read(name, ttl, key=None):
+    """读短期缓存，命中返回缓存值，否则返回 None。
+
+    把 smbd --version、dpkg-query、testparm、smbstatus 这些几十毫秒的子进程结果
+    缓存在 /var/cache/samba-manager 下，页面每次刷新就不用再跑一遍。
+    """
+    try:
+        raw = json.loads((CACHE_DIR / (name + ".json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if key is not None and str(raw.get("key")) != str(key):
+        return None
+    try:
+        if time.time() - float(raw.get("at") or 0) > ttl:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return raw.get("value")
+
+
+def cache_write(name, value, key=None):
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = CACHE_DIR / (name + ".json")
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"at": time.time(), "key": key, "value": value}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def systemd_available():
+    if os.environ.get("SM_NO_SYSTEMD"):
+        return False
+    return Path("/run/systemd/system").exists() and shutil.which("systemctl") is not None
+
+
+def samba_installed():
+    return shutil.which("smbd") is not None
+
+
+# --------------------------------------------------------------------------
+# smb.conf 读写：保留注释、顺序与原始排版，只改动真正变化的行
+# --------------------------------------------------------------------------
+
+class Entry(object):
+    __slots__ = ("kind", "text", "indent", "key", "value", "dirty")
+
+    def __init__(self, kind, text="", indent="\t", key="", value=""):
+        self.kind = kind          # raw（注释/空行/无法识别的行）或 param
+        self.text = text
+        self.indent = indent
+        self.key = key
+        self.value = value
+        self.dirty = False
+
+    def render(self):
+        if self.kind == "param" and self.dirty:
+            indent = self.indent if self.indent else "\t"
+            key = self.key if self.key.islower() else self.key.lower()
+            return "%s%s = %s" % (indent, key, self.value)
+        if self.kind == "param":
+            return self.text
+        return self.text
+
+
+class Section(object):
+    def __init__(self, name, header):
+        self.name = name
+        self.header = header
+        self.entries = []
+
+
+SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+PARAM_RE = re.compile(r"^(\s*)([A-Za-z0-9_.\- ]+?)\s*=\s*(.*)$")
+
+
+class Conf(object):
+    def __init__(self, text=""):
+        self.prelude = []
+        self.sections = []
+        if text:
+            self.parse(text)
+
+    # ---- 解析与序列化 ----
+    def parse(self, text):
+        cur = None
+        for line in text.splitlines():
+            m = SECTION_RE.match(line)
+            if m:
+                cur = Section(m.group(1).strip(), line)
+                self.sections.append(cur)
+                continue
+            stripped = line.strip()
+            if stripped == "" or stripped[0] in "#;":
+                (cur.entries if cur else self.prelude).append(Entry("raw", line))
+                continue
+            pm = PARAM_RE.match(line)
+            if pm and cur is not None:
+                cur.entries.append(
+                    Entry("param", line, pm.group(1), pm.group(2).strip(), pm.group(3).strip())
+                )
+            else:
+                (cur.entries if cur else self.prelude).append(Entry("raw", line))
+
+    def to_text(self):
+        out = [e.render() for e in self.prelude]
+        for sec in self.sections:
+            out.append(sec.header)
+            out.extend(e.render() for e in sec.entries)
+        return "\n".join(out) + "\n"
+
+    # ---- 区间操作 ----
+    def section(self, name):
+        low = (name or "").lower()
+        for sec in self.sections:
+            if sec.name.lower() == low:
+                return sec
+        return None
+
+    def ensure_section(self, name):
+        sec = self.section(name)
+        if sec is None:
+            if self.sections and self.sections[-1].entries:
+                last = self.sections[-1].entries[-1]
+                if last.kind != "raw" or last.text.strip():
+                    self.sections[-1].entries.append(Entry("raw", ""))
+            sec = Section(name, "[%s]" % name)
+            self.sections.append(sec)
+        return sec
+
+    def remove_section(self, name):
+        sec = self.section(name)
+        if sec is None:
+            return False
+        self.sections.remove(sec)
+        return True
+
+    def rename_section(self, sec, new_name):
+        sec.name = new_name
+        sec.header = "[%s]" % new_name
+
+    def share_sections(self):
+        return [s for s in self.sections if s.name.lower() not in RESERVED_SECTIONS]
+
+    # ---- 参数操作 ----
+    @staticmethod
+    def get(sec, key):
+        low = key.lower()
+        value = None
+        for entry in sec.entries:
+            if entry.kind == "param" and entry.key.lower() == low:
+                value = entry.value
+        return value
+
+    @staticmethod
+    def set(sec, key, value):
+        low = key.lower()
+        found = [e for e in sec.entries if e.kind == "param" and e.key.lower() == low]
+        if found:
+            first = found[0]
+            first.value = value
+            first.dirty = True
+            for dup in found[1:]:
+                sec.entries.remove(dup)
+            return
+        # 新行沿用本段已有参数的缩进（通常是一个制表符），别写出 3 个空格的异类格式
+        indent = "\t"
+        for item in sec.entries:
+            if item.kind == "param" and item.indent:
+                indent = item.indent
+                break
+        entry = Entry("param", indent=indent, key=key.lower(), value=value)
+        entry.dirty = True
+        # 插到最后一行参数之后，避免落到段落末尾的注释块下面
+        index = 0
+        for pos, item in enumerate(sec.entries):
+            if item.kind == "param":
+                index = pos + 1
+        sec.entries.insert(index, entry)
+
+    @staticmethod
+    def delete(sec, key):
+        low = key.lower()
+        for entry in [e for e in sec.entries if e.kind == "param" and e.key.lower() == low]:
+            sec.entries.remove(entry)
+
+
+BASE_CONF = """[global]
+\tworkgroup = WORKGROUP
+\tserver string = %h server (Samba)
+\tserver role = standalone server
+\tsecurity = user
+\tmap to guest = Never
+\tguest account = nobody
+\tlog file = /var/log/samba/log.%m
+\tmax log size = 1000
+\tlogging = file
+\tobey pam restrictions = yes
+\tunix password sync = yes
+\tpasswd program = /usr/bin/passwd %u
+\tpam password change = yes
+\tusershare allow guests = yes
+\tcreate mask = 0664
+\tdirectory mask = 0775
+"""
+
+
+def load_conf():
+    if CONF.exists():
+        return Conf(CONF.read_text(encoding="utf-8", errors="replace"))
+    return Conf(BASE_CONF)
+
+
+def backup_conf():
+    if not CONF.exists():
+        return None
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = BACKUP_DIR / ("smb.conf.%s" % stamp)
+    shutil.copy2(CONF, dest)
+    backups = sorted(BACKUP_DIR.glob("smb.conf.*"))
+    for old in backups[:-MAX_BACKUPS]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return str(dest)
+
+
+def validate_text(text):
+    """用 testparm 校验候选配置；未安装 Samba 时跳过。"""
+    if not shutil.which("testparm"):
+        return []
+    import tempfile
+
+    tmp = Path(tempfile.mkdtemp(prefix="samba-check-")) / "smb.conf"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        rc, out = run(["testparm", "-s", "--suppress-prompt", str(tmp)], timeout=30)
+        if rc == 0 and "Loaded services file OK" in out:
+            return []
+        msgs = [
+            line.strip()
+            for line in out.splitlines()
+            if line.strip().lower().startswith(("error", "unknown", "invalid", "smbconf"))
+        ]
+        if not msgs:
+            msgs = [line.strip() for line in out.splitlines() if line.strip()][-4:]
+        return msgs[:6] or ["testparm 校验未通过"]
+    finally:
+        shutil.rmtree(tmp.parent, ignore_errors=True)
+
+
+def save_conf(conf):
+    text = conf.to_text()
+    problems = validate_text(text)
+    if problems:
+        raise Fail("配置未通过 testparm 校验，已放弃保存：" + "；".join(problems))
+
+    CONF.parent.mkdir(parents=True, exist_ok=True)
+    mode = 0o644
+    if CONF.exists():
+        mode = CONF.stat().st_mode & 0o777
+        backup_conf()
+    import tempfile
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".smb.conf.", dir=str(CONF.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, CONF)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def reload_samba():
+    if not systemd_available():
+        return "systemd 不可用，配置已写入，请手动重启 smbd"
+    rc, out = run(["systemctl", "is-active", "smbd"], timeout=10)
+    if out.strip() == "active":
+        rc, out = run(["systemctl", "reload-or-restart", "smbd"], timeout=90)
+        if rc != 0:
+            raise Fail("配置已保存，但重载 smbd 失败：" + tail(out))
+        return "配置已保存并生效"
+    return "配置已保存（smbd 未运行，启动后生效）"
+
+
+# --------------------------------------------------------------------------
+# 状态采集
+# --------------------------------------------------------------------------
+
+def service_states():
+    """一次 systemctl show 拿到 smbd / nmbd 的运行状态，避免每台服务开三个子进程。"""
+    states = {
+        unit: {"name": unit, "active": "unknown", "enabled": "unknown", "sub": ""}
+        for unit in SERVICE_UNITS
+    }
+    if not systemd_available():
+        for info in states.values():
+            info["active"] = "unmanaged"
+        return states
+    rc, out = run(
+        ["systemctl", "show", "-p", "ActiveState", "-p", "UnitFileState", "-p", "SubState",
+         "smbd", "nmbd"],
+        timeout=10,
+    )
+    if rc != 0:
+        return states
+    blocks = [block for block in re.split(r"\n\s*\n", out.strip()) if block.strip()]
+    for unit, block in zip(SERVICE_UNITS, blocks):
+        info = states[unit]
+        for line in block.splitlines():
+            key, sep, value = line.partition("=")
+            if not sep:
+                continue
+            value = value.strip()
+            if key == "ActiveState" and value:
+                info["active"] = value
+            elif key == "UnitFileState" and value:
+                info["enabled"] = value
+            elif key == "SubState":
+                info["sub"] = value
+    return states
+
+
+def local_users():
+    """本机可用于 Samba 的本地账号：UID 1000~59999 的普通账号，外加已经在 Samba 里的账号。"""
+    import pwd
+
+    try:
+        samba_names = samba_user_names()
+    except Fail:
+        samba_names = set()
+
+    users = {}
+    for entry in pwd.getpwall():
+        if entry.pw_uid == 0 or entry.pw_uid >= 65534:
+            continue
+        # systemd 给服务分配的动态 UID（60000 以上）不是人能用的账号，列表里剔掉
+        if entry.pw_uid >= 60000 and entry.pw_name not in samba_names:
+            continue
+        if entry.pw_uid < 1000 and entry.pw_name not in samba_names:
+            continue
+        users[entry.pw_name] = {
+            "name": entry.pw_name,
+            "uid": entry.pw_uid,
+            "gecos": (entry.pw_gecos or "").split(",")[0],
+            "shell": entry.pw_shell or "",
+            "in_samba": entry.pw_name in samba_names,
+        }
+
+    # Samba 里存在、但系统账号已删除的残留项也列出来，方便清理
+    for name in samba_names:
+        if name not in users:
+            users[name] = {
+                "name": name,
+                "uid": None,
+                "gecos": "",
+                "shell": "",
+                "in_samba": True,
+                "missing_system_user": True,
+            }
+
+    return sorted(users.values(), key=lambda item: (not item["in_samba"], item["name"].lower()))
+
+
+def samba_user_names():
+    if not shutil.which("pdbedit"):
+        raise Fail("没有找到 pdbedit，请确认已安装 samba-common-bin")
+    rc, out = run(["pdbedit", "-L"], timeout=20)
+    if rc != 0:
+        raise Fail("读取 Samba 账号列表失败：" + tail(out))
+    names = set()
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or ":" not in line:
+            continue
+        names.add(line.split(":", 1)[0])
+    return names
+
+
+def samba_version():
+    binary = shutil.which("smbd")
+    if not binary:
+        return ""
+    try:
+        stamp = os.stat(binary).st_mtime
+    except OSError:
+        stamp = 0
+    cached = cache_read("samba-version", 3600, stamp)
+    if cached is not None:
+        return cached
+    rc, out = run([binary, "--version"], timeout=10)
+    line = out.strip().splitlines()[0] if out.strip() else ""
+    version = line.replace("Version ", "").strip()
+    if version:
+        cache_write("samba-version", version, stamp)
+    return version
+
+
+def host_name():
+    try:
+        return os.uname().nodename
+    except AttributeError:                                      # pragma: no cover - 非 Linux 兜底
+        import socket
+        return socket.gethostname()
+
+
+def default_netbios():
+    host = host_name().split(".")[0] or "debian"
+    return re.sub(r"[^A-Za-z0-9_-]", "", host)[:15].upper()
+
+
+def global_state(conf):
+    g = conf.section("global")
+    if g is None:
+        return {
+            "netbios_name": default_netbios(),
+            "workgroup": "WORKGROUP",
+            "server_string": "",
+            "anonymous": False,
+            "security": "user",
+        }
+    map_guest = (Conf.get(g, "map to guest") or "Never").strip()
+    return {
+        "netbios_name": Conf.get(g, "netbios name") or default_netbios(),
+        "workgroup": Conf.get(g, "workgroup") or "WORKGROUP",
+        "server_string": Conf.get(g, "server string") or "",
+        "anonymous": map_guest.lower() not in ("never", ""),
+        "security": Conf.get(g, "security") or "user",
+        "map_to_guest": map_guest,
+    }
+
+
+def split_tokens(raw):
+    return [token for token in re.split(r"[,\s]+", raw or "") if token]
+
+
+def split_user_rules(sec):
+    """把 valid users / write list / read list 拆成（只读用户，读写用户，组）。
+
+    匿名只读模式（guest_read）下不写 valid users，只写 write list，
+    此时 write list 里的人同样要算成读写名单，否则界面上会全部显示「无权限」，
+    再保存一次就会把 write list 清空。
+    guest_read 下被标成只读的账号记在 read list 里，保证界面回读一致。
+    """
+    valid = split_tokens(Conf.get(sec, "valid users"))
+    writable_tokens = split_tokens(Conf.get(sec, "write list"))
+    readable_tokens = split_tokens(Conf.get(sec, "read list"))
+    writable = set(token.lower() for token in writable_tokens)
+    users_ro, users_rw, groups = [], [], []
+    seen = set()
+
+    def add_group(token):
+        if token not in groups:
+            groups.append(token)
+
+    for token in valid:
+        if token.startswith(("@", "+")):
+            add_group(token)
+            continue
+        name = token.split("\\")[-1]
+        seen.add(name.lower())
+        if token.lower() in writable or name.lower() in writable:
+            users_rw.append(name)
+        else:
+            users_ro.append(name)
+
+    for token in readable_tokens:
+        if token.startswith(("@", "+")):
+            add_group(token)
+            continue
+        name = token.split("\\")[-1]
+        if name.lower() in seen or name.lower() in writable:
+            continue
+        seen.add(name.lower())
+        users_ro.append(name)
+
+    for token in writable_tokens:
+        if token.startswith(("@", "+")):
+            add_group(token)
+            continue
+        name = token.split("\\")[-1]
+        if name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        users_rw.append(name)
+
+    return users_ro, users_rw, groups
+
+
+def apply_user_rules(sec, users_ro, users_rw, groups, guest_ok=False):
+    """按用户名单写回 valid users / write list / read list，返回本共享的访问模式。
+
+    三种模式：
+      open       —— 没指定任何人，由 read only 决定所有人的只读/读写
+      listed     —— 指定了人，只有名单内账号能进（valid users）
+      guest_read —— 指定了人且允许匿名：匿名只能只读，名单里的读写用户可写。
+                    这种模式下不能写 valid users，否则 Samba 会把匿名访问拒掉；
+                    只读账号写进 read list，仅用于界面回显（有 read only=yes 兜底，
+                    不会给它们额外权限）。
+    """
+    everyone = []
+    for name in list(users_ro) + list(users_rw):
+        if name not in everyone:
+            everyone.append(name)
+
+    if not everyone and not groups:
+        Conf.delete(sec, "valid users")
+        Conf.delete(sec, "write list")
+        Conf.delete(sec, "read list")
+        return "open"
+
+    if guest_ok:
+        Conf.delete(sec, "valid users")
+        if users_rw:
+            Conf.set(sec, "write list", " ".join(users_rw))
+        else:
+            Conf.delete(sec, "write list")
+        if users_ro:
+            Conf.set(sec, "read list", " ".join(users_ro))
+        else:
+            Conf.delete(sec, "read list")
+        return "guest_read"
+
+    Conf.set(sec, "valid users", " ".join(everyone + list(groups)))
+    if users_rw:
+        Conf.set(sec, "write list", " ".join(users_rw))
+    else:
+        Conf.delete(sec, "write list")
+    Conf.delete(sec, "read list")
+    return "listed"
+
+
+def share_state(conf):
+    g = conf.section("global")
+    global_guest = truthy(Conf.get(g, "guest ok")) or truthy(Conf.get(g, "public")) if g else False
+    shares = []
+    for sec in conf.share_sections():
+        path = Conf.get(sec, "path")
+        if not path:
+            continue
+        read_only_raw = Conf.get(sec, "read only")
+        writable_raw = Conf.get(sec, "writable") or Conf.get(sec, "writeable")
+        if read_only_raw is not None:
+            read_only = truthy(read_only_raw)
+        elif writable_raw is not None:
+            read_only = not truthy(writable_raw)
+        else:
+            read_only = True
+        guest_raw = Conf.get(sec, "guest ok") or Conf.get(sec, "public")
+        guest_ok = truthy(guest_raw) if guest_raw is not None else global_guest
+        browse_raw = Conf.get(sec, "browseable") or Conf.get(sec, "browsable")
+        browseable = truthy(browse_raw) if browse_raw is not None else True
+        target = Path(path)
+        users_ro, users_rw, groups = split_user_rules(sec)
+        if not users_ro and not users_rw and not groups:
+            user_mode = "open"
+        elif guest_ok:
+            user_mode = "guest_read"
+        else:
+            user_mode = "listed"
+        shares.append(
+            {
+                "name": sec.name,
+                "path": path,
+                "comment": Conf.get(sec, "comment") or "",
+                "read_only": read_only,
+                "guest_ok": guest_ok,
+                "browseable": browseable,
+                "valid_users": Conf.get(sec, "valid users") or "",
+                "users_ro": users_ro,
+                "users_rw": users_rw,
+                "user_groups": groups,
+                "user_mode": user_mode,
+                "exists": target.is_dir(),
+                "writable": os.access(str(target), os.W_OK),
+            }
+        )
+    shares.sort(key=lambda item: item["name"].lower())
+    return shares
+
+
+def conf_check():
+    if not shutil.which("testparm"):
+        return {"ok": None, "messages": []}
+    try:
+        stat = CONF.stat()
+        key = "%d:%d" % (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = "missing"
+    cached = cache_read("conf-check", 3600, key)
+    if cached is not None:
+        return cached
+    rc, out = run(["testparm", "-s", "--suppress-prompt", str(CONF)], timeout=30)
+    ok = rc == 0 and "Loaded services file OK" in out
+    messages = [
+        line.strip()
+        for line in out.splitlines()
+        if line.strip().lower().startswith(("error", "unknown", "invalid", "warning"))
+    ]
+    result = {"ok": ok, "messages": messages[:10]}
+    cache_write("conf-check", result, key)
+    return result
+
+
+def session_count():
+    if not shutil.which("smbstatus"):
+        return None
+    cached = cache_read("sessions", 8)
+    if isinstance(cached, dict):
+        return cached.get("count")
+    rc, out = run(["smbstatus", "-b"], timeout=15)
+    if rc != 0:
+        return None
+    count = 0
+    for line in out.splitlines():
+        if re.match(r"^\s*\d+\s+\S+\s+\S+", line):
+            count += 1
+    cache_write("sessions", {"count": count})
+    return count
+
+
+def module_version():
+    """本模块（cockpit-samba-manager）的版本号，取自已安装的 deb。"""
+    override = os.environ.get("SM_VERSION")
+    if override:
+        return override
+    try:
+        stamp = (ROOT / "var/lib/dpkg/status").stat().st_mtime
+    except OSError:
+        stamp = 0
+    cached = cache_read("module-version", 300, stamp)
+    if cached is not None:
+        return cached
+    rc, out = run(["dpkg-query", "-W", "-f=${Version}", "cockpit-samba-manager"], timeout=5)
+    text = (out or "").strip()
+    version = text if rc == 0 and text and "no packages found" not in text.lower() else ""
+    cache_write("module-version", version, stamp)
+    return version
+
+
+def snapshot():
+    conf = load_conf()
+    installed = samba_installed()
+    data = {
+        "ok": True,
+        "installed": installed,
+        "version": samba_version(),
+        "module_version": module_version(),
+        "conf_path": str(CONF),
+        "hostname": host_name(),
+        "systemd": systemd_available(),
+        "global": global_state(conf),
+        "shares": share_state(conf),
+        "services": service_states(),
+        "check": conf_check(),
+        "sessions": session_count(),
+        "default_share_root": DEFAULT_SHARE_ROOT,
+        "timestamp": int(time.time()),
+    }
+    smbd = data["services"]["smbd"]
+    data["running"] = smbd["active"] == "active"
+    data["state_text"] = {
+        "active": "运行中",
+        "inactive": "已停止",
+        "failed": "启动失败",
+        "activating": "启动中",
+        "deactivating": "停止中",
+        "unmanaged": "未接管",
+        "unknown": "未知",
+    }.get(smbd["active"], smbd["active"])
+    return data
+
+
+# --------------------------------------------------------------------------
+# 各个命令
+# --------------------------------------------------------------------------
+
+def cmd_status(payload):
+    return snapshot()
+
+
+def cmd_global_save(payload):
+    netbios = str(payload.get("netbios_name") or "").strip()
+    workgroup = str(payload.get("workgroup") or "").strip()
+    server_string = str(payload.get("server_string") or "").strip()
+    anonymous = bool(payload.get("anonymous"))
+
+    if not NETBIOS_RE.match(netbios):
+        raise Fail("服务器名称需以字母或数字开头，只允许字母、数字、下划线和短横线，最长 15 个字符")
+    if not NETBIOS_RE.match(workgroup):
+        raise Fail("工作组名称需以字母或数字开头，只允许字母、数字、下划线和短横线，最长 15 个字符")
+    if len(server_string) > 120:
+        raise Fail("描述最多 120 个字符")
+
+    conf = load_conf()
+    g = conf.ensure_section("global")
+    Conf.set(g, "netbios name", netbios)
+    Conf.set(g, "workgroup", workgroup)
+    if server_string:
+        Conf.set(g, "server string", server_string)
+    else:
+        Conf.delete(g, "server string")
+    if not Conf.get(g, "security"):
+        Conf.set(g, "security", "user")
+    if anonymous:
+        Conf.set(g, "map to guest", "Bad User")
+        Conf.set(g, "guest account", "nobody")
+        Conf.set(g, "usershare allow guests", "yes")
+        Conf.set(g, "restrict anonymous", "0")
+    else:
+        Conf.set(g, "map to guest", "Never")
+        Conf.delete(g, "guest account")
+
+    save_conf(conf)
+    message = reload_samba()
+    return {"ok": True, "message": message, "status": snapshot()}
+
+
+def normalize_path(raw):
+    path = str(raw or "").strip()
+    if not path.startswith("/"):
+        raise Fail("目录必须是绝对路径，例如 /srv/samba/share")
+    path = os.path.normpath(path)
+    if path in FORBIDDEN_PATHS:
+        raise Fail("不能把系统目录 %s 共享出去，请使用 /srv、/home 下的独立目录" % path)
+    return path
+
+
+def prepare_directory(path, guest_writable, create):
+    target = Path(path)
+    created = False
+    if not target.exists():
+        if not create:
+            raise Fail("目录 %s 不存在，请先创建或勾选“自动创建目录”" % path)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            created = True
+        except OSError as exc:
+            raise Fail("创建目录失败：" + str(exc))
+    if not target.is_dir():
+        raise Fail("%s 已存在且不是目录" % path)
+
+    warnings = []
+    if guest_writable:
+        if created:
+            try:
+                shutil.chown(str(target), user="nobody", group="nogroup")
+                os.chmod(str(target), 0o2775)
+            except Exception as exc:                            # pragma: no cover
+                warnings.append("设置目录属主失败：" + str(exc))
+        elif not os.access(path, os.W_OK | os.X_OK):
+            warnings.append("匿名写入需要目录对 nobody 可写，当前 %s 权限可能不足" % path)
+    return created, warnings
+
+
+def grant_write_access(path, users, created):
+    """让名单里的读写用户真能在这份目录里落盘：目录归 nobody:nogroup，再用 ACL 逐个授权。"""
+    warnings = []
+    if created:
+        try:
+            shutil.chown(path, user="nobody", group="nogroup")
+            os.chmod(path, 0o2775)
+        except Exception as exc:                              # pragma: no cover
+            warnings.append("设置目录属主失败：" + str(exc))
+    if not users:
+        return warnings
+    setfacl = shutil.which("setfacl")
+    if not setfacl:
+        warnings.append(
+            "系统没有 setfacl（acl 包），请手工给 %s 授予 %s 的写权限" % (path, "、".join(users)))
+        return warnings
+    for name in users:
+        for spec in ("u:%s:rwx" % name, "d:u:%s:rwx" % name):
+            proc = subprocess.run([setfacl, "-m", spec, path], capture_output=True, text=True)
+            if proc.returncode != 0:
+                warnings.append("给 %s 授权失败：%s" % (name, (proc.stderr or proc.stdout).strip()))
+                break
+    return warnings
+
+
+def cmd_share_save(payload):
+    mode = str(payload.get("mode") or "create")
+    original = str(payload.get("original") or "").strip()
+    name = str(payload.get("name") or "").strip()
+    comment = str(payload.get("comment") or "").strip()
+    read_only = bool(payload.get("read_only", True))
+    guest_ok = bool(payload.get("guest_ok", False))
+    browseable = bool(payload.get("browseable", True))
+    create_dir = bool(payload.get("create_dir", True))
+    users_ro = [str(item).strip() for item in (payload.get("users_ro") or []) if str(item).strip()]
+    users_rw = [str(item).strip() for item in (payload.get("users_rw") or []) if str(item).strip()]
+
+    validate_share_name(name)
+    if name.lower() in RESERVED_SECTIONS:
+        raise Fail("“%s”是 Samba 保留名称，请换一个共享名" % name)
+    if len(comment) > 120:
+        raise Fail("说明最多 120 个字符")
+
+    import pwd
+
+    both = set(users_ro) & set(users_rw)
+    if both:
+        raise Fail("用户 %s 不能同时是只读和读写" % "、".join(sorted(both)))
+    for member in list(users_ro) + list(users_rw):
+        try:
+            pwd.getpwnam(member)
+        except KeyError:
+            raise Fail("本机没有 %s 这个系统账号，不能加入共享权限" % member)
+
+    path = normalize_path(payload.get("path"))
+    conf = load_conf()
+
+    existing = conf.section(name)
+    if existing is not None and (mode == "create" or existing.name.lower() != (original or "").lower()):
+        raise Fail("共享名“%s”已存在" % name)
+
+    if mode == "update" and original:
+        sec = conf.section(original)
+        if sec is None:
+            raise Fail("共享“%s”不存在，可能已被删除" % original)
+    else:
+        sec = conf.ensure_section(name)
+
+    if mode == "update" and original and original != name:
+        conf.rename_section(sec, name)
+
+    guest_writable = guest_ok and not read_only and not (users_ro or users_rw)
+    created, warnings = prepare_directory(path, guest_writable, create_dir)
+
+    # 保留手工写进去的 @组 / +组 规则
+    _, _, groups = split_user_rules(sec)
+    user_mode = apply_user_rules(sec, users_ro, users_rw, groups, guest_ok)
+    if users_rw:
+        warnings.extend(grant_write_access(path, users_rw, created and not guest_writable))
+
+    Conf.set(sec, "path", path)
+    if comment:
+        Conf.set(sec, "comment", comment)
+    else:
+        Conf.delete(sec, "comment")
+    if user_mode in ("listed", "guest_read"):
+        # 名单内默认只读，write list 里的人可写
+        Conf.set(sec, "read only", "yes")
+        if users_rw:
+            Conf.set(sec, "create mask", "0664")
+            Conf.set(sec, "directory mask", "0775")
+        else:
+            Conf.delete(sec, "create mask")
+            Conf.delete(sec, "directory mask")
+        if user_mode == "guest_read" and groups:
+            warnings.append("匿名只读模式下不再限制 valid users，手写的 %s 组规则本次不生效" % " ".join(groups))
+    else:
+        Conf.set(sec, "read only", "no" if not read_only else "yes")
+        if read_only:
+            Conf.delete(sec, "create mask")
+            Conf.delete(sec, "directory mask")
+        else:
+            Conf.set(sec, "create mask", "0664")
+            Conf.set(sec, "directory mask", "0775")
+    Conf.set(sec, "guest ok", "yes" if guest_ok else "no")
+    Conf.set(sec, "browseable", "yes" if browseable else "no")
+
+    save_conf(conf)
+    message = reload_samba()
+    if created:
+        message = "已创建目录 %s，%s" % (path, message)
+    return {"ok": True, "message": message, "warnings": warnings, "status": snapshot()}
+
+
+def cmd_share_delete(payload):
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise Fail("缺少共享名")
+    conf = load_conf()
+    if not conf.remove_section(name):
+        raise Fail("共享“%s”不存在" % name)
+    save_conf(conf)
+    message = reload_samba()
+    return {"ok": True, "message": "已删除共享“%s”（目录内容保留），%s" % (name, message), "status": snapshot()}
+
+
+def cmd_service(payload):
+    action = str(payload.get("action") or "").strip()
+    if action not in ("start", "stop", "restart", "reload"):
+        raise Fail("未知操作：%s" % action)
+    if not samba_installed():
+        raise Fail("Samba 尚未安装，请先点击“安装 Samba”")
+    if not systemd_available():
+        raise Fail("当前系统没有运行 systemd，无法管理服务")
+    if action == "start":
+        rc, out = run(["systemctl", "enable", "--now", "smbd", "nmbd"], timeout=120)
+    elif action == "stop":
+        rc, out = run(["systemctl", "stop", "smbd", "nmbd"], timeout=120)
+    elif action == "restart":
+        rc, out = run(["systemctl", "restart", "smbd", "nmbd"], timeout=120)
+    else:
+        rc, out = run(["systemctl", "reload-or-restart", "smbd"], timeout=120)
+    if rc != 0:
+        raise Fail("执行失败：" + tail(out))
+    return {"ok": True, "message": "smbd 已执行 %s" % action, "status": snapshot()}
+
+
+def cmd_install(payload):
+    if samba_installed():
+        return {"ok": True, "message": "Samba 已安装", "status": snapshot()}
+    if not shutil.which("apt-get"):
+        raise Fail("当前系统没有 apt-get，请手动安装 Samba 软件包")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    rc, out = run(["apt-get", "install", "-y", "samba"], timeout=900, env=env)
+    if rc != 0:
+        run(["apt-get", "update"], timeout=900, env=env)
+        rc, out = run(["apt-get", "install", "-y", "samba"], timeout=900, env=env)
+    if rc != 0:
+        raise Fail("安装 Samba 失败：" + tail(out, 800))
+    if systemd_available():
+        run(["systemctl", "enable", "--now", "smbd", "nmbd"], timeout=120)
+    return {"ok": True, "message": "Samba 安装完成", "status": snapshot()}
+
+
+def cmd_config_show(payload):
+    """返回 smb.conf 的全部内容，供页面直接查看。"""
+    try:
+        text = CONF.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        raise Fail("找不到配置文件：%s" % CONF)
+    except OSError as exc:
+        raise Fail("读取配置文件失败：%s" % exc)
+    return {"ok": True, "path": str(CONF), "text": text}
+
+
+def cmd_users_list(payload):
+    if not samba_installed():
+        raise Fail("Samba 尚未安装，请先安装 Samba")
+    return {"ok": True, "users": local_users(), "guest_account": "nobody"}
+
+
+DIRS_LIST_LIMIT = 400
+
+
+def cmd_dirs_list(payload):
+    """列出某个目录下的子目录，供共享目录路径的浏览选择使用。
+
+    传入的 path 可以是一个已存在的目录，也可以是“正在输入一半”的路径：
+    - 以 / 结尾、或本身就是已存在目录：列这个目录的子目录；
+    - 不是目录：列它的父目录里以最后一段为前缀的子目录。
+    """
+    import posixpath
+
+    raw = str(payload.get("path") or "").strip() or "/"
+    if not raw.startswith("/"):
+        raise Fail("目录路径必须是绝对路径")
+
+    prefix = ""
+    if raw.endswith("/") or os.path.isdir(raw):
+        directory = posixpath.normpath(raw)
+    else:
+        directory = posixpath.dirname(posixpath.normpath(raw)) or "/"
+        prefix = posixpath.basename(raw)
+
+    parent = posixpath.dirname(directory) or "/"
+    entries = []
+    try:
+        with os.scandir(directory) as it:
+            for item in it:
+                try:
+                    if not item.is_dir(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                if item.name.startswith("."):
+                    continue
+                if prefix and not item.name.lower().startswith(prefix.lower()):
+                    continue
+                entries.append({"name": item.name,
+                                "path": posixpath.join(directory, item.name)})
+    except PermissionError:
+        raise Fail("没有权限读取目录 %s" % directory)
+    except FileNotFoundError:
+        raise Fail("目录不存在：%s" % directory)
+    except OSError as exc:
+        raise Fail("读取目录失败：%s" % exc)
+
+    entries.sort(key=lambda row: row["name"].lower())
+    truncated = len(entries) > DIRS_LIST_LIMIT
+    return {
+        "ok": True,
+        "dir": directory,
+        "parent": parent,
+        "prefix": prefix,
+        "truncated": truncated,
+        "entries": entries[:DIRS_LIST_LIMIT],
+    }
+
+
+def _check_password(password):
+    if not isinstance(password, str) or password == "":
+        raise Fail("请输入密码")
+    if "\n" in password or "\r" in password:
+        raise Fail("密码不能包含换行符")
+    if len(password) < 6:
+        raise Fail("密码至少 6 位")
+    if len(password) > 128:
+        raise Fail("密码最多 128 位")
+
+
+def cmd_user_save(payload):
+    if not samba_installed():
+        raise Fail("Samba 尚未安装，请先安装 Samba")
+    import pwd
+
+    name = str(payload.get("user") or "").strip()
+    password = payload.get("password") or ""
+    create = bool(payload.get("create"))
+    if not name:
+        raise Fail("缺少用户名")
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        raise Fail("本机没有 %s 这个系统账号，请先用 useradd 创建" % name)
+    _check_password(password)
+
+    # 密码走 stdin，不出现在命令行参数里
+    stdin_text = "%s\n%s\n" % (password, password)
+    args = ["smbpasswd", "-a", "-s", name] if create else ["smbpasswd", "-s", name]
+    rc, out = run(args, timeout=60, stdin_text=stdin_text)
+    if rc != 0:
+        message = tail(out, 300).strip() or "未知错误"
+        raise Fail("设置密码失败：" + message)
+
+    if name not in samba_user_names():
+        raise Fail("命令已执行，但账号没有出现在 Samba 数据库里，请检查 smb.conf 的 passdb backend")
+    return {
+        "ok": True,
+        "message": ("已把 %s 添加到 Samba 并设置密码" if create else "已修改 %s 的 Samba 密码") % name,
+        "users": local_users(),
+    }
+
+
+def cmd_user_delete(payload):
+    if not samba_installed():
+        raise Fail("Samba 尚未安装，请先安装 Samba")
+    name = str(payload.get("user") or "").strip()
+    if not name:
+        raise Fail("缺少用户名")
+    if name not in samba_user_names():
+        raise Fail("%s 不是 Samba 账号" % name)
+    rc, out = run(["smbpasswd", "-x", name], timeout=60)
+    if rc != 0:
+        raise Fail("删除失败：" + tail(out, 300))
+    return {"ok": True, "message": "已从 Samba 移除 %s（系统账号保留）" % name, "users": local_users()}
+
+
+COMMANDS = {
+    "status": cmd_status,
+    "global.save": cmd_global_save,
+    "share.save": cmd_share_save,
+    "share.delete": cmd_share_delete,
+    "service": cmd_service,
+    "install": cmd_install,
+    "users.list": cmd_users_list,
+    "dirs.list": cmd_dirs_list,
+    "config.show": cmd_config_show,
+    "user.save": cmd_user_save,
+    "user.delete": cmd_user_delete,
+}
+
+
+def read_payload():
+    """从 stdin 读 JSON 参数。
+
+    Cockpit 的 cockpit.spawn() 不一定会主动关闭 stdin，直接 sys.stdin.read() 会把
+    进程一直挂住（页面停在“正在读取状态…”）。这里用 select 读，最多 0.4 秒没有
+    新数据就当输入结束，既能拿到完整参数，也不会卡死。
+    """
+    if sys.stdin.isatty():
+        return {}
+    import select
+
+    fd = sys.stdin.fileno()
+    chunks = []
+    while True:
+        ready, _, _ = select.select([fd], [], [], 0.4)
+        if not ready:
+            break
+        data = os.read(fd, 65536)
+        if not data:
+            break
+        chunks.append(data)
+    raw = b"".join(chunks).decode("utf-8", "replace")
+    return json.loads(raw) if raw.strip() else {}
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(json.dumps({"ok": False, "error": "缺少命令参数"}, ensure_ascii=False))
+        return 0
+    command = sys.argv[1]
+    handler = COMMANDS.get(command)
+    if handler is None:
+        print(json.dumps({"ok": False, "error": "未知命令：%s" % command}, ensure_ascii=False))
+        return 0
+
+    try:
+        payload = read_payload()
+    except ValueError:
+        print(json.dumps({"ok": False, "error": "参数不是合法的 JSON"}, ensure_ascii=False))
+        return 0
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": "读取参数失败：%s" % exc}, ensure_ascii=False))
+        return 0
+    if not isinstance(payload, dict):
+        print(json.dumps({"ok": False, "error": "参数必须是 JSON 对象"}, ensure_ascii=False))
+        return 0
+
+    try:
+        result = handler(payload)
+        result.setdefault("ok", True)
+    except Fail as exc:
+        result = {"ok": False, "error": str(exc)}
+    except Exception:                                           # pragma: no cover
+        import traceback
+
+        result = {"ok": False, "error": "内部错误：" + traceback.format_exc()}
+
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
