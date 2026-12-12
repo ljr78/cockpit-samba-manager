@@ -6,7 +6,7 @@
         ok: true,
         installed: true,
         version: "4.17.12-Debian",
-        module_version: "1.8.3",
+        module_version: "1.8.4",
         conf_path: "/etc/samba/smb.conf",
         hostname: "debian-fs",
         systemd: true,

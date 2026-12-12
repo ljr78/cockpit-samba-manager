@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -S
 # -*- coding: utf-8 -*-
 """
 samba-manager 后端助手（由 Cockpit 页面以 root 身份调用）
@@ -26,7 +26,6 @@ samba-manager 后端助手（由 Cockpit 页面以 root 身份调用）
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -75,6 +74,24 @@ def validate_share_name(name):
 
 class Fail(Exception):
     """可以直接展示给用户的业务错误。"""
+
+
+def which(name):
+    """在 PATH 里找可执行文件。
+
+    自己走一遍 PATH 比 import shutil 再调 shutil.which 便宜：脚本每次刷新页面都要
+    启动一次，少导入一个模块就少几毫秒。找不到时再兜底查一遍标准目录。
+    """
+    for folder in (os.environ.get("PATH") or "").split(os.pathsep):
+        if folder:
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    for folder in ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"):
+        candidate = os.path.join(folder, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -149,11 +166,11 @@ def cache_write(name, value, key=None):
 def systemd_available():
     if os.environ.get("SM_NO_SYSTEMD"):
         return False
-    return Path("/run/systemd/system").exists() and shutil.which("systemctl") is not None
+    return Path("/run/systemd/system").exists() and which("systemctl") is not None
 
 
 def samba_installed():
-    return shutil.which("smbd") is not None
+    return which("smbd") is not None
 
 
 # --------------------------------------------------------------------------
@@ -162,18 +179,18 @@ def samba_installed():
 # --------------------------------------------------------------------------
 
 def wsd_binary():
-    return shutil.which("wsdd2") or ("/usr/sbin/wsdd2" if Path("/usr/sbin/wsdd2").exists() else "")
+    return which("wsdd2") or ("/usr/sbin/wsdd2" if Path("/usr/sbin/wsdd2").exists() else "")
 
 
 def wsd_installed():
     return bool(wsd_binary())
 
 
-def wsd_names():
+def wsd_names(conf=None):
     """取 smb.conf 里的 netbios name / workgroup，过滤成 wsdd2 能安全接收的形式。"""
     name, workgroup = "", ""
     try:
-        g = load_conf().section("global")
+        g = (conf or load_conf()).section("global")
     except (Fail, OSError):
         g = None
     if g is not None:
@@ -184,28 +201,22 @@ def wsd_names():
     return name, workgroup
 
 
-def wsd_state():
+def wsd_state(states=None, conf=None, fresh=False):
+    """WSD 广播状态。states 传入时直接用里面 wsdd2 的那一项，不再单独跑 systemctl。"""
     state = {
         "installed": wsd_installed(),
         "active": False,
         "enabled": False,
         "systemd": systemd_available(),
     }
-    state["name"], state["workgroup"] = wsd_names()
+    state["name"], state["workgroup"] = wsd_names(conf)
     if not state["installed"] or not state["systemd"]:
         return state
-    rc, out = run(["systemctl", "show", "-p", "ActiveState", "-p", "UnitFileState", WSD_UNIT], timeout=10)
-    if rc != 0:
-        return state
-    for line in out.splitlines():
-        key, sep, value = line.partition("=")
-        if not sep:
-            continue
-        value = value.strip()
-        if key == "ActiveState":
-            state["active"] = value == "active"
-        elif key == "UnitFileState":
-            state["enabled"] = value in ("enabled", "enabled-runtime")
+    info = states.get(WSD_UNIT) if isinstance(states, dict) else None
+    if not isinstance(info, dict):
+        info = service_states(fresh=fresh).get(WSD_UNIT) or {}
+    state["active"] = info.get("active") == "active"
+    state["enabled"] = info.get("enabled") in ("enabled", "enabled-runtime")
     return state
 
 
@@ -407,6 +418,8 @@ def load_conf():
 def backup_conf():
     if not CONF.exists():
         return None
+    import shutil
+
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     dest = BACKUP_DIR / ("smb.conf.%s" % stamp)
@@ -422,8 +435,9 @@ def backup_conf():
 
 def validate_text(text):
     """用 testparm 校验候选配置；未安装 Samba 时跳过。"""
-    if not shutil.which("testparm"):
+    if not which("testparm"):
         return []
+    import shutil
     import tempfile
 
     tmp = Path(tempfile.mkdtemp(prefix="samba-check-")) / "smb.conf"
@@ -485,37 +499,58 @@ def reload_samba():
 # 状态采集
 # --------------------------------------------------------------------------
 
-def service_states():
-    """一次 systemctl show 拿到 smbd / nmbd 的运行状态，避免每台服务开三个子进程。"""
-    states = {
-        unit: {"name": unit, "active": "unknown", "enabled": "unknown", "sub": ""}
-        for unit in SERVICE_UNITS
-    }
+STATE_UNITS = SERVICE_UNITS + (WSD_UNIT,)
+
+
+def blank_states(units):
+    return {unit: {"name": unit, "active": "unknown", "enabled": "unknown", "sub": ""} for unit in units}
+
+
+def service_states(fresh=False):
+    """一次 systemctl show 拿到 smbd / nmbd / wsdd2 的状态，避免一个服务开三个子进程。
+
+    这一层结果按 2 秒缓存：页面刷新、来回切标签、连着点两次刷新，都会在一两秒内
+    重复请求 status，命中缓存就直接省掉 15~20ms 的子进程开销。真正改变了服务状态
+    的命令（启动/停止/安装/WSD 开关）传入 fresh=True 强制重读。
+    """
+    states = blank_states(STATE_UNITS)
     if not systemd_available():
         for info in states.values():
             info["active"] = "unmanaged"
         return states
+    if not fresh:
+        cached = cache_read("services", 2.0)
+        if isinstance(cached, dict) and all(isinstance(cached.get(unit), dict) for unit in STATE_UNITS):
+            return cached
     rc, out = run(
-        ["systemctl", "show", "-p", "ActiveState", "-p", "UnitFileState", "-p", "SubState",
-         "smbd", "nmbd"],
+        ["systemctl", "show", "-p", "Id", "-p", "ActiveState", "-p", "UnitFileState", "-p", "SubState"]
+        + list(STATE_UNITS),
         timeout=10,
     )
     if rc != 0:
         return states
-    blocks = [block for block in re.split(r"\n\s*\n", out.strip()) if block.strip()]
-    for unit, block in zip(SERVICE_UNITS, blocks):
-        info = states[unit]
+    # 按 Id= 归位，不依赖块的顺序：某个服务不存在时块的位置会变
+    for block in re.split(r"\n\s*\n", out.strip()):
+        unit, values = "", {}
         for line in block.splitlines():
             key, sep, value = line.partition("=")
             if not sep:
                 continue
             value = value.strip()
-            if key == "ActiveState" and value:
-                info["active"] = value
-            elif key == "UnitFileState" and value:
-                info["enabled"] = value
-            elif key == "SubState":
-                info["sub"] = value
+            if key == "Id":
+                unit = value.split(".")[0]
+            else:
+                values[key] = value
+        info = states.get(unit)
+        if info is None:
+            continue
+        if values.get("ActiveState"):
+            info["active"] = values["ActiveState"]
+        if values.get("UnitFileState"):
+            info["enabled"] = values["UnitFileState"]
+        if "SubState" in values:
+            info["sub"] = values["SubState"]
+    cache_write("services", states)
     return states
 
 
@@ -561,7 +596,7 @@ def local_users():
 
 
 def samba_user_names():
-    if not shutil.which("pdbedit"):
+    if not which("pdbedit"):
         raise Fail("没有找到 pdbedit，请确认已安装 samba-common-bin")
     rc, out = run(["pdbedit", "-L"], timeout=20)
     if rc != 0:
@@ -576,7 +611,7 @@ def samba_user_names():
 
 
 def samba_version():
-    binary = shutil.which("smbd")
+    binary = which("smbd")
     if not binary:
         return ""
     try:
@@ -778,7 +813,7 @@ def share_state(conf):
 
 
 def conf_check():
-    if not shutil.which("testparm"):
+    if not which("testparm"):
         return {"ok": None, "messages": []}
     try:
         stat = CONF.stat()
@@ -801,7 +836,7 @@ def conf_check():
 
 
 def session_count():
-    if not shutil.which("smbstatus"):
+    if not which("smbstatus"):
         return None
     cached = cache_read("sessions", 8)
     if isinstance(cached, dict):
@@ -836,9 +871,10 @@ def module_version():
     return version
 
 
-def snapshot():
+def snapshot(fresh=False):
     conf = load_conf()
     installed = samba_installed()
+    services = service_states(fresh=fresh)
     data = {
         "ok": True,
         "installed": installed,
@@ -849,7 +885,9 @@ def snapshot():
         "systemd": systemd_available(),
         "global": global_state(conf),
         "shares": share_state(conf),
-        "services": service_states(),
+        "services": services,
+        # WSD 状态并进同一次 status：页面加载原来要再启动一次脚本查它，现在省掉
+        "wsd": wsd_state(services, conf),
         "check": conf_check(),
         "sessions": session_count(),
         "default_share_root": DEFAULT_SHARE_ROOT,
@@ -916,7 +954,7 @@ def cmd_global_save(payload):
         run(["systemctl", "daemon-reload"], timeout=30)
         run(["systemctl", "try-restart", WSD_UNIT], timeout=60)
     message = reload_samba()
-    return {"ok": True, "message": message, "status": snapshot()}
+    return {"ok": True, "message": message, "status": snapshot(fresh=True)}
 
 
 def normalize_path(raw):
@@ -946,6 +984,8 @@ def prepare_directory(path, guest_writable, create):
     warnings = []
     if guest_writable:
         if created:
+            import shutil
+
             try:
                 shutil.chown(str(target), user="nobody", group="nogroup")
                 os.chmod(str(target), 0o2775)
@@ -960,6 +1000,8 @@ def grant_write_access(path, users, created):
     """让名单里的读写用户真能在这份目录里落盘：目录归 nobody:nogroup，再用 ACL 逐个授权。"""
     warnings = []
     if created:
+        import shutil
+
         try:
             shutil.chown(path, user="nobody", group="nogroup")
             os.chmod(path, 0o2775)
@@ -967,7 +1009,7 @@ def grant_write_access(path, users, created):
             warnings.append("设置目录属主失败：" + str(exc))
     if not users:
         return warnings
-    setfacl = shutil.which("setfacl")
+    setfacl = which("setfacl")
     if not setfacl:
         warnings.append(
             "系统没有 setfacl（acl 包），请手工给 %s 授予 %s 的写权限" % (path, "、".join(users)))
@@ -1067,7 +1109,7 @@ def cmd_share_save(payload):
     message = reload_samba()
     if created:
         message = "已创建目录 %s，%s" % (path, message)
-    return {"ok": True, "message": message, "warnings": warnings, "status": snapshot()}
+    return {"ok": True, "message": message, "warnings": warnings, "status": snapshot(fresh=True)}
 
 
 def cmd_share_delete(payload):
@@ -1079,11 +1121,11 @@ def cmd_share_delete(payload):
         raise Fail("共享“%s”不存在" % name)
     save_conf(conf)
     message = reload_samba()
-    return {"ok": True, "message": "已删除共享“%s”（目录内容保留），%s" % (name, message), "status": snapshot()}
+    return {"ok": True, "message": "已删除共享“%s”（目录内容保留），%s" % (name, message), "status": snapshot(fresh=True)}
 
 
 def cmd_wsd_status(payload):
-    return {"ok": True, "wsd": wsd_state()}
+    return {"ok": True, "wsd": wsd_state(fresh=True)}
 
 
 def cmd_wsd_save(payload):
@@ -1095,7 +1137,7 @@ def cmd_wsd_save(payload):
         remove_wsd_override()
         if systemd_available():
             run(["systemctl", "daemon-reload"], timeout=30)
-        return {"ok": True, "message": "已关闭 Windows 网络广播", "wsd": wsd_state()}
+        return {"ok": True, "message": "已关闭 Windows 网络广播", "wsd": wsd_state(fresh=True)}
 
     if not samba_installed():
         raise Fail("Samba 尚未安装，请先安装 Samba")
@@ -1103,7 +1145,7 @@ def cmd_wsd_save(payload):
         raise Fail("当前系统没有运行 systemd，无法管理 WSD 广播")
 
     if not wsd_installed():
-        if not shutil.which("apt-get"):
+        if not which("apt-get"):
             raise Fail("当前系统没有 apt-get，请手动安装 wsdd2 后重试")
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         rc, out = run(["apt-get", "install", "-y", "wsdd2"], timeout=600, env=env)
@@ -1124,7 +1166,7 @@ def cmd_wsd_save(payload):
     return {
         "ok": True,
         "message": "已在 Windows「网络」中广播服务器名 %s" % name,
-        "wsd": wsd_state(),
+        "wsd": wsd_state(fresh=True),
     }
 
 
@@ -1146,13 +1188,13 @@ def cmd_service(payload):
         rc, out = run(["systemctl", "reload-or-restart", "smbd"], timeout=120)
     if rc != 0:
         raise Fail("执行失败：" + tail(out))
-    return {"ok": True, "message": "smbd 已执行 %s" % action, "status": snapshot()}
+    return {"ok": True, "message": "smbd 已执行 %s" % action, "status": snapshot(fresh=True)}
 
 
 def cmd_install(payload):
     if samba_installed():
-        return {"ok": True, "message": "Samba 已安装", "status": snapshot()}
-    if not shutil.which("apt-get"):
+        return {"ok": True, "message": "Samba 已安装", "status": snapshot(fresh=True)}
+    if not which("apt-get"):
         raise Fail("当前系统没有 apt-get，请手动安装 Samba 软件包")
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
     rc, out = run(["apt-get", "install", "-y", "samba"], timeout=900, env=env)
@@ -1163,7 +1205,7 @@ def cmd_install(payload):
         raise Fail("安装 Samba 失败：" + tail(out, 800))
     if systemd_available():
         run(["systemctl", "enable", "--now", "smbd", "nmbd"], timeout=120)
-    return {"ok": True, "message": "Samba 安装完成", "status": snapshot()}
+    return {"ok": True, "message": "Samba 安装完成", "status": snapshot(fresh=True)}
 
 
 def cmd_config_show(payload):

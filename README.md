@@ -66,7 +66,7 @@
 **方式一：deb 包（推荐）**
 
 ```bash
-sudo dpkg -i cockpit-samba-manager_1.8.3_all.deb
+sudo dpkg -i cockpit-samba-manager_1.8.4_all.deb
 ```
 
 **方式二：源码脚本**

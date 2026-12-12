@@ -140,6 +140,8 @@
         $("global-card").hidden = !data.installed;
         $("wsd-card").hidden = !data.installed;
         $("shares-card").hidden = !data.installed;
+        // WSD 状态随 status 一起回来，页面加载不用再单独跑一次后端脚本
+        if (data.wsd) { applyWsdStatus(data.wsd); }
 
         var startBtn = $("btn-start");
         var stopBtn = $("btn-stop");
@@ -184,7 +186,12 @@
         $("global-dirty").hidden = !isGlobalDirty();
     }
 
+    var lastSharesSig = null;   // 共享列表上一次的内容指纹，没变化就不重建表格
+
     function renderShares(data) {
+        var sig = JSON.stringify(data.shares || []);
+        if (sig === lastSharesSig) { return; }
+        lastSharesSig = sig;
         var tbody = $("shares-body");
         tbody.textContent = "";
         var shares = data.shares || [];
@@ -1252,8 +1259,6 @@
     if (cachedSnapshot) { render(cachedSnapshot, true); }
     load();
     startPolling();
-    // WSD 开关的状态只查一次，不跟着轮询走
-    window.setTimeout(function () { loadWsd(); }, 600);
     // 空闲时先把本机账号读进来，之后打开弹窗就是秒开
     window.setTimeout(function () {
         fetchUsers().catch(function () {});
