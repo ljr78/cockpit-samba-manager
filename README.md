@@ -12,7 +12,6 @@
 - 工作组 / 域（写 `workgroup`）
 - 服务器描述（写 `server string`，可留空）
 - 匿名访问开关：打开写 `map to guest = Bad User` + `guest account = nobody`
-- 主浏览器与 WINS：本地主浏览器（`local master`）、首选主浏览器（`preferred master`）、OS 级别（`os level`，0–255，参与主浏览器选举的优先级，默认 20）、WINS 服务（`wins support`，让本机兼任 WINS 服务器）
 - **修改 Samba 密码**按钮：列出本机可用于 Samba 的本地账号（UID ≥ 1000），把它们添加到 Samba（`smbpasswd -a`）、直接改密码（`smbpasswd`）或从 Samba 移除（`smbpasswd -x`）
 
 **共享目录**（页面第二个标签）
@@ -67,7 +66,7 @@
 **方式一：deb 包（推荐）**
 
 ```bash
-sudo dpkg -i cockpit-samba-manager_1.8.2_all.deb
+sudo dpkg -i cockpit-samba-manager_1.8.3_all.deb
 ```
 
 **方式二：源码脚本**

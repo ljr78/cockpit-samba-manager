@@ -3,7 +3,7 @@
 set -eu
 
 SRC=$(cd "$(dirname "$0")/.." && pwd)
-VERSION=1.8.2
+VERSION=1.8.3
 PKGNAME="cockpit-samba-manager"
 OUTDIR="${SRC}/dist"
 STAGE=$(mktemp -d)
