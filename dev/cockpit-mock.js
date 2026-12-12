@@ -6,7 +6,7 @@
         ok: true,
         installed: true,
         version: "4.17.12-Debian",
-        module_version: "1.8.1",
+        module_version: "1.8.2",
         conf_path: "/etc/samba/smb.conf",
         hostname: "debian-fs",
         systemd: true,
@@ -21,6 +21,14 @@
             preferred_master: true,
             os_level: 65,
             wins_support: true
+        },
+        wsd: {
+            installed: true,
+            active: true,
+            enabled: true,
+            systemd: true,
+            name: "FILESERVER",
+            workgroup: "OFFICE"
         },
         shares: [
             {
@@ -174,6 +182,19 @@
         },
         "share.save": function () {
             return { ok: true, message: "配置已保存并生效", status: snapshot };
+        },
+        "wsd.status": function () {
+            return { ok: true, wsd: snapshot.wsd };
+        },
+        "wsd.save": function (payload) {
+            snapshot.wsd.installed = true;
+            snapshot.wsd.enabled = !!payload.enabled;
+            snapshot.wsd.active = !!payload.enabled;
+            return {
+                ok: true,
+                message: payload.enabled ? "已在 Windows「网络」中广播服务器名 FILESERVER" : "已关闭 Windows 网络广播",
+                wsd: snapshot.wsd
+            };
         },
         "share.delete": function () {
             return { ok: true, message: "已删除共享", status: snapshot };

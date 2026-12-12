@@ -31,6 +31,13 @@
 - 已连接客户端会话数、`testparm` 配置校验结果，以及展开即可查看的 `/etc/samba/smb.conf` 全文
 - 系统里没装 Samba 时，页面顶部直接给出「安装 Samba」按钮（走 apt）
 
+**Windows 网络发现（WSD 广播）**
+
+- Windows 10 1709 之后默认移除了 SMB1 客户端，靠 NetBIOS 广播维护的「网上邻居」浏览列表随之失效，Samba 服务器即使 `nmbd` 正常也不会出现在 Windows 的「网络」里（直接输 `\\192.168.0.141` 或 `\\名字` 仍能访问）
+- 打开这个开关会安装并启动 `wsdd2`，用 WS-Discovery 把服务器名广播出去，Windows 的「网络」里随即出现这台机器；开关关掉就停用并删除配置
+- 广播用的名字取自 `smb.conf` 的 `netbios name`、工作组取自 `workgroup`，改了名字保存后会自动重写配置并重启广播
+- 需要放行端口：`3702/udp`、`3702/tcp`（WSD 与属性查询）、`5355/udp`（LLMNR）
+
 ## 加载速度
 
 - 页面每次刷新只向后端发起一次调用；smbd 版本、本模块版本、`testparm` 校验结果、连接数都缓存在 `/var/cache/samba-manager`，`smb.conf` 一改动就自动失效
@@ -60,7 +67,7 @@
 **方式一：deb 包（推荐）**
 
 ```bash
-sudo dpkg -i cockpit-samba-manager_1.8.1_all.deb
+sudo dpkg -i cockpit-samba-manager_1.8.2_all.deb
 ```
 
 **方式二：源码脚本**
@@ -111,7 +118,7 @@ sudo sh ./install.sh
 ## 客户端注意事项
 
 - **Windows 10/11 默认禁止 guest 访问**。匿名共享要用起来，要么在客户端组策略里启用「不安全的来宾登录」（`AllowInsecureGuestAuth=1`），要么在本模块里给共享配一个 Samba 账号（`guest ok = no`，然后用 `smbpasswd -a 用户名` 建账号）。这是 Windows 的安全策略，不是 Samba 配置问题。
-- 防火墙需要放行 Samba：`ufw allow Samba`，或手工放行 TCP 139/445、UDP 137/138。
+- 防火墙需要放行 Samba：`ufw allow Samba`，或手工放行 TCP 139/445、UDP 137/138；要让 Windows「网络」里看得见，还要放行 UDP/TCP 3702 与 UDP 5355。
 - 只想让某几个人访问的共享，在共享弹窗的「用户权限」里给这些人选「只读」或「读写」即可，不用手写 `valid users`。手工写在 smb.conf 里的 `@组名`（如 `@sambashare`）会被识别并原样保留，界面上的用户改动不会把它冲掉。
 
 ## 目录结构

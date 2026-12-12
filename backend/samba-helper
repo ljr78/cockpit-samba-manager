@@ -41,6 +41,8 @@ BACKUP_DIR = ROOT / "var/backups/samba-manager"
 CACHE_DIR = ROOT / "var/cache/samba-manager"
 DEFAULT_SHARE_ROOT = "/srv/samba"
 SERVICE_UNITS = ("smbd", "nmbd")
+WSD_UNIT = "wsdd2"
+WSD_OVERRIDE = ROOT / "etc/systemd/system/wsdd2.service.d/name.conf"
 RESERVED_SECTIONS = {"global", "homes", "printers", "print$"}
 FORBIDDEN_PATHS = {
     "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root",
@@ -152,6 +154,81 @@ def systemd_available():
 
 def samba_installed():
     return shutil.which("smbd") is not None
+
+
+# --------------------------------------------------------------------------
+# Windows 网络发现（WSD）：Win10/11 默认不再用 NetBIOS 浏览网络，
+# 需要 wsdd2 通过 WS-Discovery 广播服务器名，机器才会出现在「网络」里
+# --------------------------------------------------------------------------
+
+def wsd_binary():
+    return shutil.which("wsdd2") or ("/usr/sbin/wsdd2" if Path("/usr/sbin/wsdd2").exists() else "")
+
+
+def wsd_installed():
+    return bool(wsd_binary())
+
+
+def wsd_names():
+    """取 smb.conf 里的 netbios name / workgroup，过滤成 wsdd2 能安全接收的形式。"""
+    name, workgroup = "", ""
+    try:
+        g = load_conf().section("global")
+    except (Fail, OSError):
+        g = None
+    if g is not None:
+        name = Conf.get(g, "netbios name") or ""
+        workgroup = Conf.get(g, "workgroup") or ""
+    name = re.sub(r"[^A-Za-z0-9_-]", "", name)[:15] or default_netbios()
+    workgroup = re.sub(r"[^A-Za-z0-9_-]", "", workgroup)[:15] or "WORKGROUP"
+    return name, workgroup
+
+
+def wsd_state():
+    state = {
+        "installed": wsd_installed(),
+        "active": False,
+        "enabled": False,
+        "systemd": systemd_available(),
+    }
+    state["name"], state["workgroup"] = wsd_names()
+    if not state["installed"] or not state["systemd"]:
+        return state
+    rc, out = run(["systemctl", "show", "-p", "ActiveState", "-p", "UnitFileState", WSD_UNIT], timeout=10)
+    if rc != 0:
+        return state
+    for line in out.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        value = value.strip()
+        if key == "ActiveState":
+            state["active"] = value == "active"
+        elif key == "UnitFileState":
+            state["enabled"] = value in ("enabled", "enabled-runtime")
+    return state
+
+
+def write_wsd_override(name, workgroup):
+    """用 drop-in 让 wsdd2 广播 smb.conf 里的名字，而不是系统 hostname。"""
+    WSD_OVERRIDE.parent.mkdir(parents=True, exist_ok=True)
+    text = (
+        "[Service]\n"
+        "ExecStart=\n"
+        "ExecStart=/usr/sbin/wsdd2 -N %s -G %s\n" % (name, workgroup)
+    )
+    WSD_OVERRIDE.write_text(text, encoding="utf-8")
+
+
+def remove_wsd_override():
+    try:
+        WSD_OVERRIDE.unlink()
+    except OSError:
+        pass
+    try:
+        WSD_OVERRIDE.parent.rmdir()
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------------
@@ -875,6 +952,11 @@ def cmd_global_save(payload):
         Conf.delete(g, "guest account")
 
     save_conf(conf)
+    # 名字或工作组改了，正在广播的 wsdd2 也要换成新名字
+    if systemd_available() and wsd_installed() and WSD_OVERRIDE.exists():
+        write_wsd_override(netbios, workgroup)
+        run(["systemctl", "daemon-reload"], timeout=30)
+        run(["systemctl", "try-restart", WSD_UNIT], timeout=60)
     message = reload_samba()
     return {"ok": True, "message": message, "status": snapshot()}
 
@@ -1040,6 +1122,52 @@ def cmd_share_delete(payload):
     save_conf(conf)
     message = reload_samba()
     return {"ok": True, "message": "已删除共享“%s”（目录内容保留），%s" % (name, message), "status": snapshot()}
+
+
+def cmd_wsd_status(payload):
+    return {"ok": True, "wsd": wsd_state()}
+
+
+def cmd_wsd_save(payload):
+    enabled = bool(payload.get("enabled"))
+
+    if not enabled:
+        if systemd_available() and wsd_installed():
+            run(["systemctl", "disable", "--now", WSD_UNIT], timeout=60)
+        remove_wsd_override()
+        if systemd_available():
+            run(["systemctl", "daemon-reload"], timeout=30)
+        return {"ok": True, "message": "已关闭 Windows 网络广播", "wsd": wsd_state()}
+
+    if not samba_installed():
+        raise Fail("Samba 尚未安装，请先安装 Samba")
+    if not systemd_available():
+        raise Fail("当前系统没有运行 systemd，无法管理 WSD 广播")
+
+    if not wsd_installed():
+        if not shutil.which("apt-get"):
+            raise Fail("当前系统没有 apt-get，请手动安装 wsdd2 后重试")
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        rc, out = run(["apt-get", "install", "-y", "wsdd2"], timeout=600, env=env)
+        if rc != 0:
+            run(["apt-get", "update"], timeout=600, env=env)
+            rc, out = run(["apt-get", "install", "-y", "wsdd2"], timeout=600, env=env)
+        if rc != 0:
+            raise Fail("安装 wsdd2 失败：" + tail(out, 700))
+        if not wsd_installed():
+            raise Fail("wsdd2 安装完成，但没有找到 /usr/sbin/wsdd2")
+
+    name, workgroup = wsd_names()
+    write_wsd_override(name, workgroup)
+    run(["systemctl", "daemon-reload"], timeout=30)
+    rc, out = run(["systemctl", "enable", "--now", WSD_UNIT], timeout=120)
+    if rc != 0:
+        raise Fail("启动 wsdd2 失败：" + tail(out, 700))
+    return {
+        "ok": True,
+        "message": "已在 Windows「网络」中广播服务器名 %s" % name,
+        "wsd": wsd_state(),
+    }
 
 
 def cmd_service(payload):
@@ -1223,6 +1351,8 @@ COMMANDS = {
     "users.list": cmd_users_list,
     "dirs.list": cmd_dirs_list,
     "config.show": cmd_config_show,
+    "wsd.status": cmd_wsd_status,
+    "wsd.save": cmd_wsd_save,
     "user.save": cmd_user_save,
     "user.delete": cmd_user_delete,
 }

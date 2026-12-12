@@ -138,6 +138,7 @@
         $("install-card").hidden = !!data.installed;
         if (!data.installed && showTab) { showTab("server"); }
         $("global-card").hidden = !data.installed;
+        $("wsd-card").hidden = !data.installed;
         $("shares-card").hidden = !data.installed;
 
         var startBtn = $("btn-start");
@@ -974,6 +975,62 @@
         });
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Windows 网络发现（WSD 广播）                                        */
+    /* ------------------------------------------------------------------ */
+
+    var wsdBusy = false;
+
+    function applyWsdStatus(wsd) {
+        var badge = $("wsd-badge");
+        var toggle = $("f-wsd");
+        if (!wsd) { return; }
+        toggle.checked = !!(wsd.active || (wsd.enabled && wsd.installed));
+        toggle.disabled = wsdBusy || !wsd.systemd;
+        if (!wsd.systemd) {
+            badge.className = "badge badge-muted";
+            setText(badge, "无 systemd");
+        } else if (!wsd.installed) {
+            badge.className = "badge badge-muted";
+            setText(badge, "未安装");
+        } else if (wsd.active) {
+            badge.className = "badge badge-ok";
+            setText(badge, "广播中");
+        } else if (wsd.enabled) {
+            badge.className = "badge badge-warn";
+            setText(badge, "已启用未运行");
+        } else {
+            badge.className = "badge badge-muted";
+            setText(badge, "未启用");
+        }
+    }
+
+    function loadWsd() {
+        backend("wsd.status").then(function (result) {
+            applyWsdStatus(result.wsd);
+        }, function () {
+            var badge = $("wsd-badge");
+            badge.className = "badge badge-muted";
+            setText(badge, "未知");
+        });
+    }
+
+    function saveWsd() {
+        var want = $("f-wsd").checked;
+        wsdBusy = true;
+        $("f-wsd").disabled = true;
+        var promise = backend("wsd.save", { enabled: want });
+        promise.then(function () {
+            wsdBusy = false;
+            loadWsd();
+        }, function () {
+            wsdBusy = false;
+            $("f-wsd").checked = !want;
+            $("f-wsd").disabled = false;
+        });
+        runAction(promise, function () {});
+    }
+
     function bind() {
         $("s-guest").addEventListener("change", syncShareFlags);
         $("btn-refresh").addEventListener("click", function () { load(); });
@@ -985,6 +1042,7 @@
             toast("正在安装 Samba，请稍候…");
         });
         $("btn-save-global").addEventListener("click", saveGlobal);
+        $("f-wsd").addEventListener("change", saveWsd);
         $("btn-reset-global").addEventListener("click", function () {
             if (baseline) { fillGlobalForm(baseline); }
         });
@@ -1213,6 +1271,8 @@
     if (cachedSnapshot) { render(cachedSnapshot, true); }
     load();
     startPolling();
+    // WSD 开关的状态只查一次，不跟着轮询走
+    window.setTimeout(function () { loadWsd(); }, 600);
     // 空闲时先把本机账号读进来，之后打开弹窗就是秒开
     window.setTimeout(function () {
         fetchUsers().catch(function () {});
